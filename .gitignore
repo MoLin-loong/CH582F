@@ -1,0 +1,7 @@
+/build/
+/obj/
+__pycache__/
+
+# Local engineering notes
+/交接会话.md
+/HANDOFF_FOR_CHATGPT.md
