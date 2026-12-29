@@ -18,8 +18,19 @@ __attribute__((aligned(4))) uint32_t MEM_BUF[BLE_MEMHEAP_SIZE / 4];
 static const StatusLedMode led_modes[] = {
     [BLE_DEBUG_INACTIVE] = STATUS_LED_OFF,
     [BLE_DEBUG_ADVERTISING] = STATUS_LED_BLINKING,
-    [BLE_DEBUG_CONNECTED] = STATUS_LED_ON,
+    /* Keep blinking while a link is up but pairing/encryption is still in progress. */
+    [BLE_DEBUG_CONNECTED] = STATUS_LED_BLINKING,
 };
+
+/* The LED only goes dark once the link is fully paired (encrypted). */
+static StatusLedMode current_led_mode(void)
+{
+    const BleDebugLinkState state = BleDebug_GetLinkState();
+    if (state == BLE_DEBUG_CONNECTED && BleDebug_IsLinkEncrypted()) {
+        return STATUS_LED_OFF;
+    }
+    return led_modes[state];
+}
 
 static BleDebugSample read_power_sample(void)
 {
@@ -169,7 +180,7 @@ int main(void)
             BleDebug_PrepareForHall();
             TMOS_SystemProcess();
             Imu_Poll();
-            StatusLed_Poll(led_modes[BleDebug_GetLinkState()]);
+            StatusLed_Poll(current_led_mode());
 #ifdef WITH_USB_DEBUG
             poll_usb_debug();
 #endif
@@ -188,7 +199,7 @@ int main(void)
 #endif
         TMOS_SystemProcess();
         Imu_Poll();
-        StatusLed_Poll(led_modes[BleDebug_GetLinkState()]);
+        StatusLed_Poll(current_led_mode());
 #ifdef WITH_USB_DEBUG
         poll_usb_debug();
 #endif

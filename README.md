@@ -8,9 +8,9 @@
 
 - `modules/power` 构建为 `libpower.a`，封装 GPIO 中断、静止计时、Idle、Sleep 和唤醒原因。
 - `modules/ble_debug` 构建为 `libble_debug.a`，封装广播、配对、绑定和调试通知，通过公开接口接收调试采样函数。
-- `modules/status_led` 构建为 `libstatus_led.a`，封装 PB15 状态灯。广播时每 500 毫秒切换亮灭，连接时常亮，进入 Idle 或 Sleep 前熄灭。PB15 高电平点亮。
+- `modules/status_led` 构建为 `libstatus_led.a`，封装 PB15 状态灯。广播时每 500 毫秒切换亮灭；链路建立但配对/加密未完成时继续闪烁，**配对完成（链路已加密）后才熄灭**，进入 Idle 或 Sleep 前熄灭。PB15 高电平点亮。
 - `modules/board_sensors` 构建为 `libboard_sensors.a`，只负责模拟量采集：压力 1（PA8 / ADC 通道 12）、压力 2（PA9 / ADC 通道 13）和电池电压（PA4 / ADC 通道 0，1:1 分压），不碰 BLE 和 GPIO 中断。单次转换用 `SYS_DisableAllIrq`/`SYS_RecoverIrq`（U 模式安全的 CSR `0x800`）避让蓝牙射频 ADC 校准。
-- `modules/game_protocol` 构建为 `libgame_protocol.a`，纯游戏协议编解码：解析 Control 命令字符串、打包 `game` 小端 int16 帧、格式化 `debug` ASCII 六元组和 11 字节 `Status` 帧。无 GATT/硬件依赖，可独立维护测试。
+- `modules/game_protocol` 构建为 `libgame_protocol.a`，纯游戏协议编解码：解析 Control 命令字符串、打包 `game` ASCII 帧、格式化 `debug` ASCII 六元组和 11 字节 `Status` 帧。无 GATT/硬件依赖，可独立维护测试。
 - `modules/game_service` 构建为 `libgame_service.a`，负责游戏 GATT 服务表、加密权限检查、游戏会话状态机与定时通知（TMOS reload task）。`game` 和 `debug` 共用 `board_sensors`、`imu` 采样，由 `game_protocol` 分别编码。
 - `modules/imu` 构建为 `libimu.a`，封装 BMI220/BMI270 SPI0 驱动与 Madgwick 姿态解算，对外提供 `imu.h` C 接口。SPI0 使用 PA12（CS）、PA13（SCK）、PA14（MOSI）、PA15（MISO）。陀螺零偏存于 Data Flash 的 `0x5000` 和 `0x6000` 区。0.3.19 已在实板上验证 BMI270 采样、角度输出和静止校准。
 - `modules/usb_debug` 在诊断构建中提供 USB CDC 串口，使用 PB10、PB11。USB 串口在进入 Sleep 前关闭，唤醒重启后重新枚举。
@@ -56,7 +56,7 @@ last_drop=19
 
 ## 游戏端蓝牙协议
 
-游戏命令和二进制回帧沿用 `c289661` 的协议。自 0.3.20 起，`debug` 按《BlowHero 固件文档》第 3.3 节输出姿态和零偏。霍尔、振动和休眠状态仍可通过独立的调试服务查看。
+游戏命令沿用 `c289661` 的协议。**自 0.3.40 起，`game` / `gameN` 的回帧由小端 `int16` 二进制改为与 `debug` 同风格的 ASCII 文本**（压力整数 mN、角度整数度，正数不带符号），便于直接用串口/终端类工具观察。自 0.3.20 起，`debug` 按《BlowHero 固件文档》第 3.3 节输出姿态和零偏。霍尔、振动和休眠状态仍可通过独立的调试服务查看。
 
 ### GATT 服务与安全
 
@@ -78,17 +78,18 @@ last_drop=19
 
 | 命令 | 含义 | Input Data 回发内容 | 尝试周期 |
 | --- | --- | --- | --- |
-| `game` / `game1` | 仅压力 1（掩码 bit0） | 1 个 `int16` 小端（mN），2 字节 | 10 ms |
-| `gameN`（`N` 为 1–15 十进制掩码） | bit0 压力 1 (mN)、bit1 压力 2 (mN)、bit2 Pitch (°×100)、bit3 Roll (°×100) | 入选字段按 bit0→bit3 顺序紧密排列为 `int16` 小端，帧长 = `2 × 选中字段数`，无帧头/序号/换行 | 10 ms |
+| `game` / `game1` | 仅压力 1（掩码 bit0） | ASCII `(P1)`，如 `(2847)`，无换行 | 10 ms |
+| `gameN`（`N` 为 1–15 十进制掩码） | bit0 压力 1 (mN)、bit1 压力 2 (mN)、bit2 Pitch (°)、bit3 Roll (°) | ASCII `(字段,字段,…)`：入选字段按 bit0→bit3 顺序，逗号分隔、括号包裹；压力为整数 mN，角度为整数度（四舍五入，负数带 `-`，正数不加符号），如 `game3` → `(2847,2653)`、`game12` → `(12,-6)`、`game15` → `(2847,2653,12,-6)`；无帧头/序号/换行 | 10 ms |
 | `debug` | 调试文本流 | ASCII `(Pitch,Roll,压力1,压力2,电池电压,陀螺仪X轴零偏)`，如 `(+12.34,-5.67,2847,2653,3.30,+0.015)`，无换行 | 12 ms（实际 19 tick ≈ 84 帧/秒） |
 | `std` | 停止数据流并校准陀螺零偏（静置约 1 秒） | 无数据帧；结果看 Status 的 `last_error` | — |
 | `exit` | 停止数据流（回到空闲） | 停发 Input Data，Status 仍按订阅周期发送 | — |
+| `ver` | 查询当前固件版本号（不改变当前推流/校准状态） | 一条版本号 ASCII 通知，如 `0.3.34`（无引号/换行/NUL），需已订阅 Input Data（未订阅时先挂起，订阅后补发一次） | 仅回 1 次 |
 
 - 查看姿态文本时，先协商 MTU（建议 247）并订阅 Input Data，再向 Control 写入 `debug`。每次通知发送一整个六元组，MTU 装不下时丢弃整帧。前两项与 `game12` 同源，单位为度，带正负号并保留两位小数。压力字段与 `game3` 同源，均以毫牛（mN）为单位，电压单位为 V，末项为姿态坐标系 X 轴零偏（°/s，芯片 Z 轴零偏取反），未校准时为 `+0.000`。
 - `debug` 等待 IMU 就绪后开始发送。若 Status 的 `last_error` 为 `-19`，仍发送压力和电压，角度与零偏填零，此时不能把零值当作实测姿态。含角度的 `gameN` 则只在 IMU 就绪时发送完整帧。
 - `game` 与 `game1` 均只发 P1，不启动 IMU。P1 使用 `round(172 × (4095 − x) / x)`，P2 使用 `round(318 × (4095 − x) / x)`。两路公式直接输出毫牛（mN），无需再乘换算系数。各自的 ADC 平均码为 x，输出范围 0–32767 mN，x 为 0 时取上限。采样失败时跳过整帧。
 - 0.3.33 的 `game` 定时周期为 10 ms（16 tick，目标 100 帧/秒）。`debug` 配置为 12 ms（19 tick，实际 11.875 ms，约 84 帧/秒）。两种模式在当前连接间隔未知或大于 20 ms 时请求 12.5–20 ms。手机或电脑决定实际间隔。推流期间 Status 通知间隔至少 200 ms，仍可随时读取。Status 内的周期字段指 Input Data。定时触发、成功入队和客户端收到是三个独立计数。
-- `game12` 只发 Pitch、Roll，按小端有符号 16 位整数依次解码，各除以 100 得到度数。沿用原版坐标，加速度映射为 (+Z, −X, +Y)，陀螺仪扣除芯片零偏后映射为 (−Z, +X, −Y)，抬头为正。启动和采样中断超过 100 ms 后，用首个加速度模长在 0.75–1.25 g 的样本初始化倾角。上电或切换模式时放稳设备有利于首帧准确。`std` 校准陀螺零偏，倾角以重力方向为基准。
+- `game12` 只发 Pitch、Roll，格式为 `(12,-6)`，直接是整数度（四舍五入，负数带 `-`，正数不加符号），无需再除以 100。沿用原版坐标，加速度映射为 (+Z, −X, +Y)，陀螺仪扣除芯片零偏后映射为 (−Z, +X, −Y)，抬头为正。启动和采样中断超过 100 ms 后，用首个加速度模长在 0.75–1.25 g 的样本初始化倾角。上电或切换模式时放稳设备有利于首帧准确。`std` 校准陀螺零偏，倾角以重力方向为基准。
 - `last_error` 值：`0` 正常（或校准进行中）；`-11` 校准期间检测到移动；`-5` 零偏写入 Flash 失败；`-19` IMU 不可用/采样超时。
 - 切换模式建议先发 `exit` 并稍等排空，再发下一条命令：BLE 写入响应不代表客户端通知队列已清空，仍可能先收到几条上一模式已入队的通知。
 
@@ -108,10 +109,15 @@ last_drop=19
 - 游戏推流依赖 BLE 连接；连接期间 `main.c` 按原逻辑保持静止休眠抑制。断开连接或霍尔待休眠时自动停止游戏流和 IMU 采样并清理 CCCD。
 - 霍尔磁铁靠近（`Power_IsHallPending()`）时，先 `GameService_Stop()` 再 `BleDebug_PrepareForHall()` 断连停播，随后进入原有 `LowPower_Shutdown`。
 - OTA 进行中（`Ota_IsBusy()`）拒绝新的 Control 命令并暂停推流，保证升级带宽。
+- **外设按命令按需启动（0.3.37 起，省电）**：
+  - ADC 不再常开。`BoardSensors_Init()` 只在开机时做一次零偏校准，随后立即 `ADC_DisablePower()`；每次 `ReadPressure1Mn` / `ReadPressure2Mn` / `ReadBatteryMv` 才上电、转换、读完即断电。空闲或未订阅时 ADC 保持关闭。
+  - 电池只在本机真正消费时采样：已订阅 Battery Level 通知，或 `debug` 推流中（文本含电压）；收到 `debug` 命令时先采样一次，保证首帧电压不是 0。空闲且未订阅时不再每秒读电池。
+  - BMI270 只在 `gameN` 掩码包含 Pitch/Roll（bit2/bit3）或执行 `std` 校准时启动；`exit`、校准结束、断连、霍尔待休眠都会 `Imu_Stop()`，现在停止时无论处于初始化哪一步都会写 `PWR_CTRL=0` 让传感器进入 suspend，并关闭 SPI0 模块（`R8_SPI0_CTRL_MOD = RB_SPI_ALL_CLEAR`，CS 拉高）。
+  - 压力只按 `gameN` 选中的字段读取；未选中的通道不触发 ADC 转换。
 
 ### 协议自测与绑定排障
 
-电脑在 Windows 蓝牙中与 `AI Reface` 配对后，可运行自动化验收脚本（覆盖服务发现、非法命令 `0x13`、`game` 各掩码帧长、`debug` 文本、Status、电量读写订阅和 `exit`）：
+电脑在 Windows 蓝牙中与 `AI Reface` 配对后，可运行自动化验收脚本（覆盖服务发现、非法命令 `0x13`、`game` 各掩码 ASCII 帧、`debug` 文本、Status、电量读写订阅和 `exit`）：
 
 ```powershell
 python tools/test_game_ble.py <蓝牙地址>
@@ -125,7 +131,7 @@ python tools/test_game_ble.py <蓝牙地址>
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
-gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -DWITH_OTA -DWITH_USB_DEBUG -Itests/host -Isdk/BLE/LIB -Imodules/game_protocol -Imodules/game_service -Imodules/imu -Imodules/board_sensors -Imodules/ota tests/host/game_service_test.c modules/game_protocol/game_protocol.c -o build/game_service_test.exe
+gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -DWITH_OTA -DWITH_USB_DEBUG -Itests/host -Isdk/BLE/LIB -Imodules/ble_debug -Imodules/game_protocol -Imodules/game_service -Imodules/imu -Imodules/board_sensors -Imodules/ota tests/host/game_service_test.c modules/game_protocol/game_protocol.c -o build/game_service_test.exe
 .\build\game_service_test.exe
 python tools/test_ota_flash.py
 ```

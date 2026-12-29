@@ -2,6 +2,7 @@
 
 #include "HAL.h"
 #include "board_sensors.h"
+#include "firmware_version.h"
 #include "game_protocol.h"
 #include "game_service.h"
 #include "imu.h"
@@ -82,6 +83,7 @@ static uint8_t calibrating;
 static int16_t last_error;
 static int battery_mv;
 static uint8_t stream_link_requested;
+static uint8_t version_reply_pending;
 static uint32_t last_stream_status;
 static uint16_t connection_interval;
 #ifdef WITH_USB_DEBUG
@@ -178,6 +180,31 @@ static uint8_t notify_bytes(uint16_t conn, uint16_t handle, const void *data, ui
     return TRUE;
 }
 
+static void refresh_battery(void)
+{
+    const int mv = BoardSensors_ReadBatteryMv();
+    if (mv < 0) {
+        return;
+    }
+    battery_mv = mv;
+    battery_percent = (uint8_t)BoardSensors_BatteryPercent(mv);
+}
+
+static void flush_version_reply(void)
+{
+    if (!version_reply_pending) {
+        return;
+    }
+    const uint16_t conn = active_conn;
+    if (conn == GAP_CONNHANDLE_INIT || !linkDB_Up(conn) || !data_notify_enabled(conn)) {
+        return;
+    }
+    if (notify_bytes(conn, game_attributes[ATTR_INPUT_DATA].handle,
+                     FIRMWARE_VERSION_STRING, sizeof(FIRMWARE_VERSION_STRING) - 1u)) {
+        version_reply_pending = FALSE;
+    }
+}
+
 static uint8_t is_cccd(const gattAttribute_t *attr)
 {
     return attr->type.len == ATT_BT_UUID_SIZE &&
@@ -194,6 +221,7 @@ static void restart_stream_timer(void)
 void GameService_Stop(void)
 {
     stream_mode = STREAM_IDLE;
+    version_reply_pending = FALSE;
     calibrating = FALSE;
     last_error = 0;
     Imu_Stop();
@@ -257,6 +285,18 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
 #endif
 
     const GameCommand cmd = GameProtocol_ParseCommand(value, len);
+    if (cmd.type == GAME_CMD_VER) {
+        if (active_conn == GAP_CONNHANDLE_INIT) {
+            active_conn = handle;
+        }
+        /* Query only: keep the current stream/calibration untouched and notify on Input Data. */
+        version_reply_pending = TRUE;
+        flush_version_reply();
+        if (version_reply_pending) {
+            restart_stream_timer();
+        }
+        return SUCCESS;
+    }
     uint8_t start_calibration = FALSE;
     switch (cmd.type) {
         case GAME_CMD_GAME:
@@ -266,6 +306,8 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
         case GAME_CMD_DEBUG:
             game_fields = GAME_FIELD_ALL;
             stream_mode = STREAM_DEBUG;
+            /* The debug text carries battery volts, so sample once when the command arrives. */
+            refresh_battery();
             break;
         case GAME_CMD_STD:
             start_calibration = TRUE;
@@ -400,6 +442,8 @@ static void tick_stream(void)
         last_error = -19;
     }
 
+    flush_version_reply();
+
     if (stream_mode != STREAM_IDLE && data_notify_enabled(conn)) {
 #ifdef WITH_USB_DEBUG
         ++debug_stats.ticks;
@@ -423,17 +467,16 @@ static void tick_stream(void)
 
 static void tick_battery(void)
 {
-    const int mv = BoardSensors_ReadBatteryMv();
-    if (mv < 0) {
-        return;
+    const uint16_t conn = active_conn;
+    const uint8_t linked = conn != GAP_CONNHANDLE_INIT && linkDB_Up(conn) && link_is_encrypted(conn);
+    const uint8_t notify = linked &&
+        GATTServApp_ReadCharCfg(conn, battery_clients) == GATT_CLIENT_CFG_NOTIFY;
+    /* Command-driven sampling: keep the ADC off unless battery data is consumed. */
+    if (notify || (linked && stream_mode == STREAM_DEBUG)) {
+        refresh_battery();
     }
-    battery_mv = mv;
-    battery_percent = (uint8_t)BoardSensors_BatteryPercent(mv);
-    if (active_conn != GAP_CONNHANDLE_INIT && linkDB_Up(active_conn) &&
-        link_is_encrypted(active_conn) &&
-        GATTServApp_ReadCharCfg(active_conn, battery_clients) == GATT_CLIENT_CFG_NOTIFY) {
-        notify_bytes(active_conn, battery_attributes[BATT_ATTR_LEVEL].handle,
-                     &battery_percent, 1u);
+    if (notify) {
+        notify_bytes(conn, battery_attributes[BATT_ATTR_LEVEL].handle, &battery_percent, 1u);
     }
 }
 

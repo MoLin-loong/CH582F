@@ -25,6 +25,7 @@ typedef enum {
     GAME_CMD_DEBUG,
     GAME_CMD_STD,
     GAME_CMD_EXIT,
+    GAME_CMD_VER,    /* replies with FIRMWARE_VERSION_STRING on Input Data */
 } GameCommandType;
 
 typedef struct {
@@ -36,9 +37,12 @@ typedef struct {
 GameCommand GameProtocol_ParseCommand(const uint8_t *value, uint16_t length);
 
 /*
- * Packs selected fields in bit order 0..3 as little-endian int16 (2 bytes each).
+ * ASCII frame in the same style as the debug text, for easy terminal/host debugging:
+ * (field,field,...) in bit order 0..3, only the selected fields.
  * values[0]=P1(mN), values[1]=P2(mN), values[2]=pitch(0.01 deg), values[3]=roll(0.01 deg).
- * Returns frame byte length, or 0 on invalid arguments.
+ * Pressure prints as an integer, angles as whole degrees rounded to nearest
+ * (negative keeps '-', positive carries no sign, e.g. (2847,2653,12,-6)).
+ * Returns frame byte length (no NUL, no newline), or 0 on invalid arguments.
  */
 uint16_t GameProtocol_FormatGameFrame(const int16_t values[4], uint8_t mask,
                                       uint8_t *out, uint16_t out_size);

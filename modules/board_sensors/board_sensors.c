@@ -10,12 +10,32 @@
 #define PRESSURE_ADC_MAX 4095
 
 static int16_t adc_offset;
+static uint8_t adc_powered;
+
+/* The ADC stays powered down unless a read is requested (command-driven sampling). */
+static void adc_acquire(void)
+{
+    if (!adc_powered) {
+        ADC_ExtSingleChSampInit(SampleFreq_3_2, ADC_PGA_0);
+        DelayUs(20); /* Settle after power-on, same as the original boot sequence. */
+        adc_powered = TRUE;
+    }
+}
+
+static void adc_release(void)
+{
+    if (adc_powered) {
+        ADC_DisablePower();
+        adc_powered = FALSE;
+    }
+}
 
 void BoardSensors_Init(void)
 {
-    ADC_ExtSingleChSampInit(SampleFreq_3_2, ADC_PGA_0);
-    DelayUs(20);
+    /* One-time offset calibration at boot, then keep the ADC off until a read happens. */
+    adc_acquire();
     adc_offset = ADC_DataCalib_Rough();
+    adc_release();
 }
 
 /* BLE RF calibration also uses the ADC; protect one conversion. U-mode safe (CSR 0x800). */
@@ -67,7 +87,9 @@ static int adc_millivolts(int raw, int zero_code, int codes_per_reference)
 
 int16_t BoardSensors_ReadPressure1Mn(void)
 {
+    adc_acquire();
     const int raw = adc_read(PRESSURE1_ADC_CHANNEL, ADC_PGA_0);
+    adc_release();
     if (raw < 0) {
         return -1;
     }
@@ -87,7 +109,9 @@ int16_t BoardSensors_ReadPressure1Mn(void)
 
 int BoardSensors_ReadPressure2Mn(void)
 {
+    adc_acquire();
     const int raw = adc_read(PRESSURE2_ADC_CHANNEL, ADC_PGA_0);
+    adc_release();
     if (raw < 0) {
         return -1;
     }
@@ -107,8 +131,10 @@ int BoardSensors_ReadPressure2Mn(void)
 
 int BoardSensors_ReadBatteryMv(void)
 {
+    adc_acquire();
     int code = adc_read(BATTERY_ADC_CHANNEL, ADC_PGA_0);
     if (code < 0) {
+        adc_release();
         return -1;
     }
     int divider_mv = adc_millivolts(code, 0, 2048);
@@ -116,10 +142,12 @@ int BoardSensors_ReadBatteryMv(void)
         /* Switch to -6 dB range so a full cell does not clip. */
         code = adc_read(BATTERY_ADC_CHANNEL, ADC_PGA_1_2);
         if (code < 0) {
+            adc_release();
             return -1;
         }
         divider_mv = adc_millivolts(code, 1024, 1024);
     }
+    adc_release();
     return 2 * divider_mv;
 }
 

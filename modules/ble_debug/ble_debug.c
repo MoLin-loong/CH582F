@@ -1,10 +1,11 @@
 #include "HAL.h"
 #include "ble_debug.h"
+#include "firmware_version.h"
 
 #define START_EVENT 0x0001u
 #define NOTIFY_EVENT 0x0002u
 #define DEVICE_NAME_BYTES 'A', 'I', ' ', 'R', 'e', 'f', 'a', 'c', 'e'
-#define FIRMWARE_REVISION 0, 3, 33
+#define FIRMWARE_REVISION FIRMWARE_VERSION_MAJOR, FIRMWARE_VERSION_MINOR, FIRMWARE_VERSION_PATCH
 #define DEBUG_SERVICE_UUID 0x01, 0x00, 0xdd, 0xef, 0x63, 0xcd, 0x1b, 0xb4, \
                            0x7e, 0x47, 0xda, 0x0a, 0x9c, 0x01, 0x93, 0x6d
 #define STATUS_CAPACITY (sizeof("wake=unknown hall=1\nvib=1 idle_ms=65535\n" \
@@ -231,6 +232,11 @@ static void role_changed(gapRole_States_t state, gapRoleEvent_t *event)
 BleDebugLinkState BleDebug_GetLinkState(void)
 {
     return link_state;
+}
+
+uint8_t BleDebug_IsLinkEncrypted(void)
+{
+    return connection != INVALID_CONNHANDLE && linkDB_State(connection, LINK_ENCRYPTED) != 0;
 }
 
 static uint8_t set_advertising(uint8_t enabled)

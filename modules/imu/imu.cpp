@@ -315,8 +315,11 @@ bool Imu_HasFailed(void)
 void Imu_Stop(void)
 {
     calibration = {};
-    if (state == State::Ready || state == State::Warmup) {
+    if (state != State::Idle) {
+        /* Suspend the sensor even when stopped mid-initialisation, then shut SPI0 down. */
         writeRegister(kPowerCtrl, 0);
+        GPIOA_SetBits(kCs);
+        R8_SPI0_CTRL_MOD = RB_SPI_ALL_CLEAR;
     }
     sampleFresh = false;
     anglePending = false;

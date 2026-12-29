@@ -24,6 +24,29 @@ DEBUG_STATUS = "6d93019c-0ada-477e-b41b-cd63efdd0002"
 GAME_DEBUG_RE = re.compile(
     rb"\(([+-]\d+\.\d{2}),([+-]\d+\.\d{2}),-?\d+,-?\d+,\d+\.\d{2},[+-]\d+\.\d{3}\)"
 )
+PRESSURE_FIELD_RE = re.compile(rb"\d+")
+ANGLE_FIELD_RE = re.compile(rb"-?\d+")
+
+
+def parse_game_frame(frame, mask):
+    """Parse an ASCII game frame: (field,field,...) in bit order, or None when malformed.
+
+    Pressure fields are plain integers (mN); angles are whole degrees, negative values
+    keep a leading '-', positive values carry no sign.
+    """
+    if not (frame.startswith(b"(") and frame.endswith(b")")):
+        return None
+    fields = frame[1:-1].split(b",")
+    bits = [bit for bit in range(4) if mask & (1 << bit)]
+    if len(fields) != len(bits):
+        return None
+    values = []
+    for bit, field in zip(bits, fields):
+        pattern = PRESSURE_FIELD_RE if bit < 2 else ANGLE_FIELD_RE
+        if not pattern.fullmatch(field):
+            return None
+        values.append(int(field))
+    return values
 
 
 def parse_status(frame):
@@ -66,7 +89,7 @@ async def measure_fps(client, command):
             packets = list(frames)
             n_status = len(statuses)
             if is_game:
-                good = sum(len(data) == 2 and struct.unpack("<h", data)[0] >= 0 for _, data in packets)
+                good = sum(parse_game_frame(data, 1) is not None for _, data in packets)
             else:
                 good = sum(is_valid_debug_frame(data) for _, data in packets)
             gaps = [b[0] - a[0] for a, b in zip(packets, packets[1:])]
@@ -155,8 +178,8 @@ async def run(address, require_imu=False, fps_command=None):
             await expect_invalid(cmd, label)
 
         frames, st_frames = await measure(b"game3", 0.6)
-        ok(len(frames) >= 5 and all(len(f) == 4 for f in frames),
-           f"game3 sends 4-byte P1/P2 frames ({len(frames)} frames)")
+        ok(len(frames) >= 5 and all(parse_game_frame(f, 3) is not None for f in frames),
+           f"game3 sends ASCII P1,P2 frames ({len(frames)} frames, sample={frames[:1]})")
         st = parse_status(await client.read_gatt_char(STATUS))
         ok(st["streaming"] == 1 and st["period_ms"] == 10 and st["data_notify"] == 1,
            f"game3 Status frame streaming=1 period=10 ({st})")
@@ -164,14 +187,15 @@ async def run(address, require_imu=False, fps_command=None):
            f"Status notifications 11 bytes ({len(st_frames)} frames)")
 
         frames, _ = await measure(b"game", 0.4)
-        ok(len(frames) >= 5 and all(len(f) == 2 for f in frames),
-           f"Bare game sends 2-byte P1 frames ({len(frames)} frames)")
+        ok(len(frames) >= 5 and all(parse_game_frame(f, 1) is not None for f in frames),
+           f"Bare game sends ASCII P1 frames ({len(frames)} frames, sample={frames[:1]})")
 
         frames, _ = await measure(b"game5", 0.8)
         if require_imu:
             ok(len(frames) >= 5, f"game5 returned pressure and pitch ({len(frames)} frames)")
         if frames:
-            ok(all(len(f) == 4 for f in frames), f"game5 sends 4-byte P1/Pitch frames ({len(frames)})")
+            ok(all(parse_game_frame(f, 5) is not None for f in frames),
+               f"game5 sends ASCII P1,Pitch frames ({len(frames)} frames, sample={frames[:1]})")
         else:
             st = parse_status(await client.read_gatt_char(STATUS))
             ok(st["last_error"] in (0, -19), f"game5 waits for angles (no partial frames), Status={st}")
@@ -180,7 +204,8 @@ async def run(address, require_imu=False, fps_command=None):
         if require_imu:
             ok(len(frames) >= 5, f"game15 returned all four fields ({len(frames)} frames)")
         if frames:
-            ok(all(len(f) == 8 for f in frames), f"game15 sends 8-byte frames ({len(frames)} frames)")
+            ok(all(parse_game_frame(f, 15) is not None for f in frames),
+               f"game15 sends ASCII 4-field frames ({len(frames)} frames, sample={frames[:1]})")
         else:
             st = parse_status(await client.read_gatt_char(STATUS))
             ok(st["streaming"] == 1 and st["last_error"] in (0, -19),
@@ -189,11 +214,12 @@ async def run(address, require_imu=False, fps_command=None):
         if require_imu:
             frames, _ = await measure(b"game12", 2.0)
             st = parse_status(await client.read_gatt_char(STATUS))
-            ok(st["last_error"] == 0 and len(frames) >= 5 and all(len(f) == 4 for f in frames),
+            ok(st["last_error"] == 0 and len(frames) >= 5 and
+               all(parse_game_frame(f, 12) is not None for f in frames),
                f"game12 Pitch/Roll ({len(frames)} frames, status={st})")
-            angles = [struct.unpack("<hh", frame) for frame in frames]
-            ok(all(abs(p) <= 9000 and abs(r) <= 18000 for p, r in angles),
-               f"Pitch/Roll in range, first={angles[0]} last={angles[-1]} (0.01 deg)")
+            angles = [parse_game_frame(frame, 12) for frame in frames]
+            ok(all(abs(p) <= 90 and abs(r) <= 180 for p, r in angles),
+               f"Pitch/Roll in range, first={angles[0]} last={angles[-1]} (deg)")
 
         frames, _ = await measure(b"debug", 1.2)
         ok(len(frames) > 0 and all(is_valid_debug_frame(f) for f in frames),
@@ -233,7 +259,7 @@ if __name__ == "__main__":
     parser.add_argument("address", help="Bluetooth address of the paired AI Reface to test")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--game-fps", dest="fps_command", action="store_const", const=b"game",
-                      help="Measure two-byte P1 notifications with and without Status. No calibration.")
+                      help="Measure ASCII P1 notifications with and without Status. No calibration.")
     mode.add_argument("--debug-fps", dest="fps_command", action="store_const", const=b"debug",
                       help="Measure debug notifications with and without Status. No calibration.")
     mode.add_argument("--require-imu", action="store_true",

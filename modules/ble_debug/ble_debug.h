@@ -22,6 +22,8 @@ typedef enum {
 /* Pass a sample reader and call once after GAPRole_PeripheralInit. */
 void BleDebug_Init(BleDebugSampleReader sample_reader);
 BleDebugLinkState BleDebug_GetLinkState(void);
+/* True only after pairing/encryption finished on the current link. */
+uint8_t BleDebug_IsLinkEncrypted(void);
 /* Returns true after advertising has stopped and there is no BLE connection. */
 uint8_t BleDebug_StopAdvertising(void);
 void BleDebug_StartAdvertising(void);
