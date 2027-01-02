@@ -14,7 +14,22 @@
 void BoardSensors_Init(void);
 int16_t BoardSensors_ReadPressure1Mn(void);
 int BoardSensors_ReadPressure2Mn(void);
-int BoardSensors_ReadBatteryMv(void);
+
+typedef enum {
+    BOARD_BATTERY_NOT_SAMPLED,
+    BOARD_BATTERY_OK,
+    BOARD_BATTERY_ADC_TIMEOUT,
+    BOARD_BATTERY_ADC_SATURATED,
+} BoardBatterySampleStatus;
+
+typedef struct {
+    int16_t raw_code; /* ADC average before applying the offset, or -1 on timeout. */
+    int16_t cell_mv;  /* -1 when this attempt did not measure a voltage. */
+    int8_t gain_db;
+    BoardBatterySampleStatus status;
+} BoardBatterySample;
+
+BoardBatterySample BoardSensors_ReadBattery(void);
 unsigned BoardSensors_BatteryPercent(int millivolts);
 
 #endif

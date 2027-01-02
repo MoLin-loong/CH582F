@@ -12,6 +12,7 @@ typedef struct {
 } BleDebugSample;
 
 typedef BleDebugSample (*BleDebugSampleReader)(void);
+typedef uint16_t (*BleDebugDetailFormatter)(char *text, uint16_t capacity);
 
 typedef enum {
     BLE_DEBUG_INACTIVE,
@@ -20,8 +21,9 @@ typedef enum {
 } BleDebugLinkState;
 
 /* Pass a sample reader and call once after GAPRole_PeripheralInit. */
-void BleDebug_Init(BleDebugSampleReader sample_reader);
+void BleDebug_Init(BleDebugSampleReader sample_reader, BleDebugDetailFormatter format_detail);
 BleDebugLinkState BleDebug_GetLinkState(void);
+uint8_t BleDebug_GetLastDisconnectReason(void);
 /* True only after pairing/encryption finished on the current link. */
 uint8_t BleDebug_IsLinkEncrypted(void);
 /* Returns true after advertising has stopped and there is no BLE connection. */

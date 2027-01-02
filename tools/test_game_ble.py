@@ -22,7 +22,7 @@ BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
 DEBUG_STATUS = "6d93019c-0ada-477e-b41b-cd63efdd0002"
 
 GAME_DEBUG_RE = re.compile(
-    rb"\(([+-]\d+\.\d{2}),([+-]\d+\.\d{2}),-?\d+,-?\d+,\d+\.\d{2},[+-]\d+\.\d{3}\)"
+    rb"\(([+-]\d+\.\d{2}),([+-]\d+\.\d{2}),-?\d+,-?\d+,(?:\d+\.\d{2}|-1\.00),[+-]\d+\.\d{3}\)"
 )
 PRESSURE_FIELD_RE = re.compile(rb"\d+")
 ANGLE_FIELD_RE = re.compile(rb"-?\d+")
@@ -63,7 +63,10 @@ def parse_status(frame):
 
 def is_valid_debug_frame(frame):
     match = GAME_DEBUG_RE.fullmatch(frame)
-    return match is not None and abs(float(match[1])) <= 90 and abs(float(match[2])) <= 180
+    if match is None:
+        return False
+    pitch, roll = float(match[1]), float(match[2])
+    return (abs(pitch) <= 90 and abs(roll) <= 180) or (pitch, roll) == (91, 181)
 
 
 async def measure_fps(client, command):
@@ -191,25 +194,22 @@ async def run(address, require_imu=False, fps_command=None):
            f"Bare game sends ASCII P1 frames ({len(frames)} frames, sample={frames[:1]})")
 
         frames, _ = await measure(b"game5", 0.8)
+        game5 = [parse_game_frame(frame, 5) for frame in frames]
+        ok(len(game5) >= 5 and all(frame is not None and (abs(frame[1]) <= 90 or frame[1] == 91)
+                                   for frame in game5),
+           f"game5 sends pressure with live or unavailable pitch ({len(frames)} frames)")
         if require_imu:
-            ok(len(frames) >= 5, f"game5 returned pressure and pitch ({len(frames)} frames)")
-        if frames:
-            ok(all(parse_game_frame(f, 5) is not None for f in frames),
-               f"game5 sends ASCII P1,Pitch frames ({len(frames)} frames, sample={frames[:1]})")
-        else:
-            st = parse_status(await client.read_gatt_char(STATUS))
-            ok(st["last_error"] in (0, -19), f"game5 waits for angles (no partial frames), Status={st}")
+            ok(sum(abs(frame[1]) <= 90 for frame in game5) >= 5, "game5 has live pitch")
 
         frames, _ = await measure(b"game15", 1.5)
+        game15 = [parse_game_frame(frame, 15) for frame in frames]
+        ok(len(game15) >= 5 and all(frame is not None and
+                                   ((abs(frame[2]) <= 90 and abs(frame[3]) <= 180) or frame[2:] == [91, 181])
+                                   for frame in game15),
+           f"game15 sends both pressures with live or unavailable angles ({len(frames)} frames)")
         if require_imu:
-            ok(len(frames) >= 5, f"game15 returned all four fields ({len(frames)} frames)")
-        if frames:
-            ok(all(parse_game_frame(f, 15) is not None for f in frames),
-               f"game15 sends ASCII 4-field frames ({len(frames)} frames, sample={frames[:1]})")
-        else:
-            st = parse_status(await client.read_gatt_char(STATUS))
-            ok(st["streaming"] == 1 and st["last_error"] in (0, -19),
-               f"game15 angle unavailable -> no short frames + last_error={st['last_error']}")
+            ok(sum(abs(frame[2]) <= 90 and abs(frame[3]) <= 180 for frame in game15) >= 5,
+               "game15 has live pitch and roll")
 
         if require_imu:
             frames, _ = await measure(b"game12", 2.0)

@@ -5,7 +5,7 @@
 
 /*
  * Pure wire-format codec for the game host protocol (no GATT or hardware access).
- * Binary game frames match reference commit c289661.
+ * Game and debug telemetry use ASCII.
  */
 #define GAME_FIELD_PRESSURE1 (1u << 0)
 #define GAME_FIELD_PRESSURE2 (1u << 1)
@@ -13,6 +13,8 @@
 #define GAME_FIELD_ROLL      (1u << 3)
 #define GAME_FIELD_ANGLES    (GAME_FIELD_PITCH | GAME_FIELD_ROLL)
 #define GAME_FIELD_ALL       15u
+#define GAME_INVALID_PITCH_CENTIDEG 9100
+#define GAME_INVALID_ROLL_CENTIDEG 18100
 
 #define GAME_STATUS_SIZE        11u
 #define GAME_STREAM_PERIOD_MS   10u
@@ -26,6 +28,10 @@ typedef enum {
     GAME_CMD_STD,
     GAME_CMD_EXIT,
     GAME_CMD_VER,    /* replies with FIRMWARE_VERSION_STRING on Input Data */
+#ifdef WITH_USB_DEBUG
+    GAME_CMD_DIAG_IMU,
+    GAME_CMD_DIAG_TX,
+#endif
 } GameCommandType;
 
 typedef struct {
@@ -42,6 +48,7 @@ GameCommand GameProtocol_ParseCommand(const uint8_t *value, uint16_t length);
  * values[0]=P1(mN), values[1]=P2(mN), values[2]=pitch(0.01 deg), values[3]=roll(0.01 deg).
  * Pressure prints as an integer, angles as whole degrees rounded to nearest
  * (negative keeps '-', positive carries no sign, e.g. (2847,2653,12,-6)).
+ * In mixed pressure/angle frames, Pitch 91 and Roll 181 mean unavailable.
  * Returns frame byte length (no NUL, no newline), or 0 on invalid arguments.
  */
 uint16_t GameProtocol_FormatGameFrame(const int16_t values[4], uint8_t mask,
@@ -50,6 +57,7 @@ uint16_t GameProtocol_FormatGameFrame(const int16_t values[4], uint8_t mask,
 /*
  * Uses the same values as FormatGameFrame, in wire order P1,P2,pitch,roll.
  * ASCII output: (pitch,roll,P1,P2,volts,gyroBiasX) with both pressures in mN.
+ * Unavailable readings use 91.00/181.00 for angles and -1.00 for voltage.
  * Returns length excluding NUL, or 0 if it would not fit (never truncates a frame).
  */
 uint16_t GameProtocol_FormatDebugText(const int16_t values[4], int battery_mv, int32_t bias_mdps,

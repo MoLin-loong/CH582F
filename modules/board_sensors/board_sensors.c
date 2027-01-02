@@ -129,26 +129,30 @@ int BoardSensors_ReadPressure2Mn(void)
     return (int)(mn + 0.5);
 }
 
-int BoardSensors_ReadBatteryMv(void)
+BoardBatterySample BoardSensors_ReadBattery(void)
 {
+    BoardBatterySample sample = {.raw_code = -1, .cell_mv = -1};
     adc_acquire();
     int code = adc_read(BATTERY_ADC_CHANNEL, ADC_PGA_0);
-    if (code < 0) {
-        adc_release();
-        return -1;
-    }
-    int divider_mv = adc_millivolts(code, 0, 2048);
-    if (divider_mv >= 1950) {
+    if (code >= 0 && adc_millivolts(code, 0, 2048) >= 1950) {
         /* Switch to -6 dB range so a full cell does not clip. */
+        sample.gain_db = -6;
         code = adc_read(BATTERY_ADC_CHANNEL, ADC_PGA_1_2);
-        if (code < 0) {
-            adc_release();
-            return -1;
-        }
-        divider_mv = adc_millivolts(code, 1024, 1024);
     }
     adc_release();
-    return 2 * divider_mv;
+
+    sample.raw_code = (int16_t)code;
+    if (code < 0) {
+        sample.status = BOARD_BATTERY_ADC_TIMEOUT;
+    } else if (code == 0 || code == (int)RB_ADC_DATA) {
+        sample.status = BOARD_BATTERY_ADC_SATURATED;
+    } else {
+        const int divider_mv = sample.gain_db == 0 ? adc_millivolts(code, 0, 2048)
+                                                   : adc_millivolts(code, 1024, 1024);
+        sample.cell_mv = (int16_t)(2 * divider_mv);
+        sample.status = BOARD_BATTERY_OK;
+    }
+    return sample;
 }
 
 unsigned BoardSensors_BatteryPercent(int millivolts)

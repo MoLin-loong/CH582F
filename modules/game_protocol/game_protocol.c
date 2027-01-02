@@ -44,6 +44,16 @@ GameCommand GameProtocol_ParseCommand(const uint8_t *value, uint16_t length)
         const GameCommand cmd = {GAME_CMD_VER, 0u};
         return cmd;
     }
+#ifdef WITH_USB_DEBUG
+    if (length == 7u && memcmp(value, "diagimu", 7u) == 0) {
+        const GameCommand cmd = {GAME_CMD_DIAG_IMU, GAME_FIELD_PRESSURE1 | GAME_FIELD_PRESSURE2};
+        return cmd;
+    }
+    if (length == 6u && memcmp(value, "diagtx", 6u) == 0) {
+        const GameCommand cmd = {GAME_CMD_DIAG_TX, GAME_FIELD_ALL};
+        return cmd;
+    }
+#endif
     return invalid;
 }
 
@@ -103,11 +113,12 @@ uint16_t GameProtocol_FormatDebugText(const int16_t values[4], int battery_mv, i
     const int pitch = values[2] < 0 ? -values[2] : values[2];
     const int roll = values[3] < 0 ? -values[3] : values[3];
     const unsigned bias = bias_mdps < 0 ? 0u - (unsigned)bias_mdps : (unsigned)bias_mdps;
-    const int centivolts = (battery_mv + 5) / 10;
-    const int len = snprintf(out, out_size, "(%c%d.%02d,%c%d.%02d,%d,%d,%d.%02d,%c%u.%03u)",
+    const int centivolts = battery_mv < 0 ? 100 : (battery_mv + 5) / 10;
+    const int len = snprintf(out, out_size, "(%c%d.%02d,%c%d.%02d,%d,%d,%s%d.%02d,%c%u.%03u)",
                              values[2] < 0 ? '-' : '+', pitch / 100, pitch % 100,
                              values[3] < 0 ? '-' : '+', roll / 100, roll % 100,
-                             values[0], values[1], centivolts / 100, centivolts % 100,
+                             values[0], values[1], battery_mv < 0 ? "-" : "",
+                             centivolts / 100, centivolts % 100,
                              bias_mdps < 0 ? '-' : '+', bias / 1000u, bias % 1000u);
     if (len <= 0 || len >= (int)out_size) {
         return 0u;

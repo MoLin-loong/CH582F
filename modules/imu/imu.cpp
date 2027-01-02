@@ -11,6 +11,7 @@ namespace {
 constexpr uint32_t kFusionHz = 200;
 constexpr float kDpsPerLsb = 2000.0f / 32768.0f;
 constexpr uint32_t kPeriod = FREQ_SYS / kFusionHz;
+constexpr uint32_t kFreshLimit = FREQ_SYS / 10;
 constexpr uint32_t kCs = GPIO_Pin_12;
 constexpr uint8_t kChipId = 0x00;
 constexpr uint8_t kBmi270Id = 0x24;
@@ -42,6 +43,7 @@ uint8_t chipId;
 uint8_t internalStatus;
 uint32_t nextSample;
 uint32_t lastSample;
+uint32_t lastTiltSample;
 enum class State { Idle, Identify, Retry, Reset, Configure, Upload, Check, Warmup, Ready, Failed };
 State state = State::Idle;
 uint32_t nextStep;
@@ -201,6 +203,9 @@ bool transferByte(uint8_t tx, uint8_t *rx)
             return true;
         }
     }
+#ifdef WITH_USB_DEBUG
+    ++debugSample.spi_timeouts;
+#endif
     return false;
 }
 
@@ -439,6 +444,7 @@ static void prepareTilt()
     if (tiltReady) {
         pitchCenti = toCentidegrees(pitch);
         rollCenti = toCentidegrees(roll);
+        lastTiltSample = lastSample;
     }
     anglePending = false;
     formatRequested = false;
@@ -459,14 +465,16 @@ void Imu_Poll(void)
         return;
     }
     const uint32_t now = SYS_GetSysTickCnt();
-    if (static_cast<int32_t>(now - nextSample) < 0) {
-        if (formatRequested && anglePending && sampleFresh && !calibration.active) {
-            prepareTilt();
-        }
+    const uint32_t elapsed = now - lastSample;
+    if (formatRequested && anglePending && sampleFresh && !calibration.active && elapsed <= kFreshLimit) {
+        /* Leave a TMOS turn between fusion and the trigonometric conversion. */
+        prepareTilt();
         return;
     }
-    const uint32_t elapsed = now - lastSample;
-    if (elapsed > FREQ_SYS / 10) {
+    if (static_cast<int32_t>(now - nextSample) < 0) {
+        return;
+    }
+    if (elapsed > kFreshLimit) {
         sampleFresh = false;
         tiltReady = false;
     }
@@ -474,6 +482,9 @@ void Imu_Poll(void)
     uint8_t bytes[12];
     if (!readRegisters(kStatus, &status, 1) || status == 0xFF || !(status & kGyroReady) ||
         !readRegisters(kAccelData, bytes, sizeof(bytes))) {
+#ifdef WITH_USB_DEBUG
+        ++debugSample.missed_polls;
+#endif
         // Independent sensor and MCU clocks drift. Yield to BLE while waiting
         // for fresh gyro data instead of losing an entire 5 ms period.
         nextSample = now + FREQ_SYS / 4000; // 250 us
@@ -522,7 +533,7 @@ int32_t Imu_GetGyroBiasXMdps(void)
 bool Imu_GetTilt(int16_t *pitch, int16_t *roll)
 {
     formatRequested = true;
-    if (!tiltReady || !sampleFresh || SYS_GetSysTickCnt() - lastSample > FREQ_SYS / 10) {
+    if (!tiltReady || !sampleFresh || SYS_GetSysTickCnt() - lastTiltSample > kFreshLimit) {
         return false;
     }
     *pitch = pitchCenti;
@@ -539,6 +550,9 @@ bool Imu_GetDebugSample(ImuDebugSample *sample)
     *sample = debugSample;
     sample->chip_id = chipId;
     sample->internal_status = internalStatus;
+    sample->stage = static_cast<uint8_t>(state);
+    sample->sample_age_ms = debugSample.samples == 0 ? UINT32_MAX :
+                            (SYS_GetSysTickCnt() - lastSample) / (FREQ_SYS / 1000u);
     return true;
 }
 #endif

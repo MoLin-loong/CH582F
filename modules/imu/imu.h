@@ -37,6 +37,10 @@ typedef struct {
     int16_t accel[3];
     int16_t gyro[3];
     uint32_t samples;
+    uint32_t missed_polls;
+    uint32_t spi_timeouts;
+    uint32_t sample_age_ms;
+    uint8_t stage;
 } ImuDebugSample;
 bool Imu_GetDebugSample(ImuDebugSample *sample);
 #endif

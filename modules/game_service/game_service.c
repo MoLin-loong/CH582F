@@ -12,7 +12,10 @@
 
 #define STREAM_EVENT  0x0001u
 #define BATTERY_EVENT 0x0002u
+#define BATTERY_RETRY_EVENT 0x0004u
 #define BATTERY_PERIOD_MS 1000u
+#define BATTERY_RETRY_MS 30u
+#define BATTERY_MAX_RETRIES 8u
 #define STREAM_STATUS_MS 200u
 /* 12.5-20 ms, same window OTA uses reliably on phones and Windows. */
 #define STREAM_CONN_INTERVAL_MIN 10u
@@ -73,7 +76,7 @@ static gattAttribute_t battery_attributes[] = {
     {{ATT_BT_UUID_SIZE, clientCharCfgUUID}, GATT_PERMIT_READ | GATT_PERMIT_ENCRYPT_WRITE, 0,
      (uint8_t *)battery_clients},
 };
-enum { BATT_ATTR_LEVEL = 2 };
+enum { BATT_ATTR_LEVEL = 2, BATT_ATTR_CCCD = 3 };
 
 static tmosTaskID game_task;
 static uint16_t active_conn = GAP_CONNHANDLE_INIT;
@@ -81,13 +84,24 @@ static StreamMode stream_mode = STREAM_IDLE;
 static uint8_t game_fields;
 static uint8_t calibrating;
 static int16_t last_error;
-static int battery_mv;
+static GameBatteryDebug battery = {
+    .sample = {.raw_code = -1, .cell_mv = -1},
+    .last_good_mv = -1,
+    .cccd_result = 0xFFu,
+    .register_result = 0xFFu,
+    .timer_result = 0xFFu,
+    .notify_result = 0xFFu,
+    .last_notify_failure = 0xFFu,
+};
+static uint32_t battery_last_good_tick;
+static uint8_t battery_retries_left;
 static uint8_t stream_link_requested;
 static uint8_t version_reply_pending;
 static uint32_t last_stream_status;
 static uint16_t connection_interval;
 #ifdef WITH_USB_DEBUG
 static GameDebugStats debug_stats;
+static GameCommandType diagnostic_mode;
 #endif
 
 static void read_interval(linkDBItem_t *link)
@@ -160,34 +174,67 @@ static void format_status(uint16_t conn, uint8_t frame[GAME_STATUS_SIZE])
                               last_error, led_mode, uptime_ms);
 }
 
-static uint8_t notify_bytes(uint16_t conn, uint16_t handle, const void *data, uint16_t length)
+static bStatus_t notify_bytes(uint16_t conn, uint16_t handle, const void *data, uint16_t length)
 {
-    if (!link_is_encrypted(conn) || ATT_GetMTU(conn) < length + 3u) {
-        return FALSE;
+    if (!link_is_encrypted(conn)) {
+        return ATT_ERR_INSUFFICIENT_ENCRYPT;
+    }
+    if (ATT_GetMTU(conn) < length + 3u) {
+        return bleInvalidRange;
     }
     attHandleValueNoti_t packet = {0};
     packet.handle = handle;
     packet.len = length;
     packet.pValue = GATT_bm_alloc(conn, ATT_HANDLE_VALUE_NOTI, length, NULL, 0);
     if (packet.pValue == NULL) {
-        return FALSE;
+        return bleMemAllocError;
     }
     tmos_memcpy(packet.pValue, data, length);
-    if (GATT_Notification(conn, &packet, FALSE) != SUCCESS) {
+    const bStatus_t result = GATT_Notification(conn, &packet, FALSE);
+    if (result != SUCCESS) {
         GATT_bm_free((gattMsg_t *)&packet, ATT_HANDLE_VALUE_NOTI);
-        return FALSE;
     }
-    return TRUE;
+    return result;
 }
 
 static void refresh_battery(void)
 {
-    const int mv = BoardSensors_ReadBatteryMv();
-    if (mv < 0) {
+    battery.sample = BoardSensors_ReadBattery();
+    if (battery.sample.status != BOARD_BATTERY_OK) {
+        ++battery.samples_failed;
+        battery.last_sample_failure = battery.sample.status;
         return;
     }
-    battery_mv = mv;
-    battery_percent = (uint8_t)BoardSensors_BatteryPercent(mv);
+    ++battery.samples_ok;
+    battery_last_good_tick = TMOS_GetSystemClock();
+    battery.last_good_mv = battery.sample.cell_mv;
+    battery_percent = (uint8_t)BoardSensors_BatteryPercent(battery.last_good_mv);
+}
+
+void GameService_GetBatteryDebug(GameBatteryDebug *snapshot)
+{
+    *snapshot = battery;
+    snapshot->connection = active_conn;
+    snapshot->encrypted = link_is_encrypted(active_conn);
+    snapshot->cccd = active_conn == GAP_CONNHANDLE_INIT ? 0u :
+                     GATTServApp_ReadCharCfg(active_conn, battery_clients);
+    const uint32_t ticks = TMOS_GetSystemClock() - battery_last_good_tick;
+    snapshot->last_good_age_ms = battery.last_good_mv < 0 ? UINT32_MAX :
+                                 (uint32_t)((uint64_t)ticks * SYSTEM_TIME_MICROSEN / 1000u);
+}
+
+static void start_battery_timer(void)
+{
+    battery.timer_result = tmos_start_reload_task(game_task, BATTERY_EVENT,
+                                                  MS1_TO_SYSTEM_TIME(BATTERY_PERIOD_MS));
+}
+
+static void request_battery_sample(void)
+{
+    if (battery.timer_result != SUCCESS) {
+        start_battery_timer();
+    }
+    tmos_set_event(game_task, BATTERY_EVENT);
 }
 
 static void flush_version_reply(void)
@@ -200,7 +247,7 @@ static void flush_version_reply(void)
         return;
     }
     if (notify_bytes(conn, game_attributes[ATTR_INPUT_DATA].handle,
-                     FIRMWARE_VERSION_STRING, sizeof(FIRMWARE_VERSION_STRING) - 1u)) {
+                     FIRMWARE_VERSION_STRING, sizeof(FIRMWARE_VERSION_STRING) - 1u) == SUCCESS) {
         version_reply_pending = FALSE;
     }
 }
@@ -221,6 +268,9 @@ static void restart_stream_timer(void)
 void GameService_Stop(void)
 {
     stream_mode = STREAM_IDLE;
+#ifdef WITH_USB_DEBUG
+    diagnostic_mode = GAME_CMD_INVALID;
+#endif
     version_reply_pending = FALSE;
     calibrating = FALSE;
     last_error = 0;
@@ -247,6 +297,9 @@ static bStatus_t read_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t 
         format_status(handle, frame);
         size = sizeof(frame);
     } else if (attr == &battery_attributes[BATT_ATTR_LEVEL]) {
+        if (battery.last_good_mv < 0) {
+            return ATT_ERR_UNLIKELY;
+        }
         frame[0] = battery_percent;
         size = 1u;
     } else {
@@ -266,11 +319,27 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
 {
     (void)method;
     if (!link_is_encrypted(handle)) {
+        if (attr == &battery_attributes[BATT_ATTR_CCCD]) {
+            battery.cccd_result = ATT_ERR_INSUFFICIENT_ENCRYPT;
+        }
         return ATT_ERR_INSUFFICIENT_ENCRYPT;
     }
     if (is_cccd(attr)) {
-        return GATTServApp_ProcessCCCWriteReq(handle, attr, value, len, offset,
-                                              GATT_CLIENT_CFG_NOTIFY);
+        const bStatus_t result = GATTServApp_ProcessCCCWriteReq(handle, attr, value, len, offset,
+                                                                GATT_CLIENT_CFG_NOTIFY);
+        if (attr == &battery_attributes[BATT_ATTR_CCCD]) {
+            battery.cccd_result = result;
+            if (result == SUCCESS) {
+                if (active_conn == GAP_CONNHANDLE_INIT) {
+                    active_conn = handle;
+                }
+                battery_retries_left = 0u;
+                if (GATTServApp_ReadCharCfg(handle, battery_clients) == GATT_CLIENT_CFG_NOTIFY) {
+                    request_battery_sample();
+                }
+            }
+        }
+        return result;
     }
     if (attr != &game_attributes[ATTR_CONTROL]) {
         return ATT_ERR_WRITE_NOT_PERMITTED;
@@ -299,6 +368,10 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
     }
     uint8_t start_calibration = FALSE;
     switch (cmd.type) {
+#ifdef WITH_USB_DEBUG
+        case GAME_CMD_DIAG_IMU:
+        case GAME_CMD_DIAG_TX:
+#endif
         case GAME_CMD_GAME:
             game_fields = cmd.fields;
             stream_mode = STREAM_GAME;
@@ -306,8 +379,7 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
         case GAME_CMD_DEBUG:
             game_fields = GAME_FIELD_ALL;
             stream_mode = STREAM_DEBUG;
-            /* The debug text carries battery volts, so sample once when the command arrives. */
-            refresh_battery();
+            request_battery_sample();
             break;
         case GAME_CMD_STD:
             start_calibration = TRUE;
@@ -320,6 +392,13 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
             return ATT_ERR_VALUE_NOT_ALLOWED;
     }
 
+    uint8_t run_imu = (game_fields & GAME_FIELD_ANGLES) != 0u;
+#ifdef WITH_USB_DEBUG
+    diagnostic_mode = cmd.type;
+    if (diagnostic_mode == GAME_CMD_DIAG_IMU || diagnostic_mode == GAME_CMD_DIAG_TX) {
+        run_imu = diagnostic_mode == GAME_CMD_DIAG_IMU;
+    }
+#endif
     if (active_conn == GAP_CONNHANDLE_INIT) {
         active_conn = handle;
     }
@@ -332,7 +411,7 @@ static bStatus_t write_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t
     calibrating = start_calibration;
     if (calibrating) {
         Imu_Calibrate();
-    } else if (stream_mode != STREAM_IDLE && (game_fields & GAME_FIELD_ANGLES)) {
+    } else if (stream_mode != STREAM_IDLE && run_imu) {
         Imu_Start();
     } else {
         Imu_Stop();
@@ -353,6 +432,8 @@ static void link_changed(uint16_t handle, uint8_t change)
         (change == LINKDB_STATUS_UPDATE_STATEFLAGS && linkDB_Up(handle))) {
         if (active_conn == GAP_CONNHANDLE_INIT) {
             active_conn = handle;
+            battery.cccd_result = 0xFFu;
+            battery.notify_result = 0xFFu;
         }
         return;
     }
@@ -363,6 +444,7 @@ static void link_changed(uint16_t handle, uint8_t change)
         GATTServApp_InitCharCfg(handle, battery_clients);
         if (handle == active_conn) {
             active_conn = GAP_CONNHANDLE_INIT;
+            battery_retries_left = 0u;
             stream_link_requested = FALSE;
             GameService_Stop();
         }
@@ -372,20 +454,49 @@ static void link_changed(uint16_t handle, uint8_t change)
 static void notify_input(uint16_t conn)
 {
     int16_t values[4] = {0};
-    const uint8_t missing_imu = stream_mode == STREAM_DEBUG && Imu_HasFailed();
-    if ((game_fields & GAME_FIELD_ANGLES) && !missing_imu &&
-        !Imu_GetTilt(&values[2], &values[3])) {
-        return;
+    uint8_t tilt_valid = FALSE;
+    uint8_t wants_tilt = (game_fields & GAME_FIELD_ANGLES) != 0u;
+#ifdef WITH_USB_DEBUG
+    if (diagnostic_mode == GAME_CMD_DIAG_TX) {
+        /* Match the angles in the Windows reproduction, with SPI and fusion off. */
+        values[2] = -500;
+        values[3] = -100;
+        wants_tilt = FALSE;
+    } else if (diagnostic_mode == GAME_CMD_DIAG_IMU) {
+        /* Run the same acquisition/fusion/angle calculation, transmit pressure only. */
+        wants_tilt = TRUE;
+    }
+#endif
+    if (wants_tilt) {
+        const uint8_t imu_failed = Imu_HasFailed();
+        tilt_valid = !imu_failed && Imu_GetTilt(&values[2], &values[3]);
+        last_error = imu_failed ? -19 : (tilt_valid ? 0 : -61); /* ENODEV / ENODATA */
+        if (!tilt_valid) {
+#ifdef WITH_USB_DEBUG
+            ++debug_stats.tilt_unavailable;
+#endif
+            if (!(game_fields & (GAME_FIELD_PRESSURE1 | GAME_FIELD_PRESSURE2))) {
+                return;
+            }
+            values[2] = GAME_INVALID_PITCH_CENTIDEG;
+            values[3] = GAME_INVALID_ROLL_CENTIDEG;
+        }
     }
     if (game_fields & GAME_FIELD_PRESSURE1) {
         values[0] = BoardSensors_ReadPressure1Mn();
         if (values[0] < 0) {
+#ifdef WITH_USB_DEBUG
+            ++debug_stats.pressure_failures;
+#endif
             return;
         }
     }
     if (game_fields & GAME_FIELD_PRESSURE2) {
         const int pressure = BoardSensors_ReadPressure2Mn();
         if (pressure < 0) {
+#ifdef WITH_USB_DEBUG
+            ++debug_stats.pressure_failures;
+#endif
             return;
         }
         values[1] = (int16_t)pressure;
@@ -394,22 +505,22 @@ static void notify_input(uint16_t conn)
     uint8_t frame[64];
     uint16_t length;
     if (stream_mode == STREAM_DEBUG) {
-        /* Keep pressure and battery diagnostics available on boards without an IMU. */
-        const int32_t bias = missing_imu ? 0 : Imu_GetGyroBiasXMdps();
-        length = GameProtocol_FormatDebugText(values, battery_mv, bias, (char *)frame, sizeof(frame));
+        const int32_t bias = tilt_valid ? Imu_GetGyroBiasXMdps() : 0;
+        length = GameProtocol_FormatDebugText(values, battery.sample.cell_mv, bias, (char *)frame, sizeof(frame));
     } else {
         length = GameProtocol_FormatGameFrame(values, game_fields, frame, sizeof(frame));
     }
-    const uint8_t queued = length &&
-        notify_bytes(conn, game_attributes[ATTR_INPUT_DATA].handle, frame, length);
+    const bStatus_t result = length ?
+        notify_bytes(conn, game_attributes[ATTR_INPUT_DATA].handle, frame, length) : INVALIDPARAMETER;
 #ifdef WITH_USB_DEBUG
-    if (queued) {
+    if (result == SUCCESS) {
         ++debug_stats.queued;
     } else {
         ++debug_stats.dropped;
+        debug_stats.last_tx_error = result;
     }
 #else
-    (void)queued;
+    (void)result;
 #endif
 }
 
@@ -459,24 +570,58 @@ static void tick_stream(void)
         }
         uint8_t frame[GAME_STATUS_SIZE];
         format_status(conn, frame);
-        if (notify_bytes(conn, game_attributes[ATTR_STATUS].handle, frame, sizeof(frame))) {
+        if (notify_bytes(conn, game_attributes[ATTR_STATUS].handle, frame, sizeof(frame)) == SUCCESS) {
             last_stream_status = now;
         }
     }
 }
 
+static uint8_t battery_notify_enabled(uint16_t conn)
+{
+    return link_is_encrypted(conn) && linkDB_Up(conn) &&
+           GATTServApp_ReadCharCfg(conn, battery_clients) == GATT_CLIENT_CFG_NOTIFY;
+}
+
+static void send_battery_notification(void)
+{
+    const uint16_t conn = active_conn;
+    if (!battery_notify_enabled(conn) || battery.sample.status != BOARD_BATTERY_OK) {
+        battery_retries_left = 0u;
+        return;
+    }
+    battery.notify_result = notify_bytes(conn, battery_attributes[BATT_ATTR_LEVEL].handle,
+                                         &battery_percent, 1u);
+    if (battery.notify_result == SUCCESS) {
+        ++battery.notifications_queued;
+        battery_retries_left = 0u;
+        return;
+    }
+    ++battery.notifications_failed;
+    battery.last_notify_failure = battery.notify_result;
+    /* CH58x also returns blePending during concurrent IMU and game streaming. */
+    if (battery_retries_left && (battery.notify_result == blePending || battery.notify_result == MSG_BUFFER_NOT_AVAIL ||
+        battery.notify_result == bleMemAllocError || battery.notify_result == bleNoResources)) {
+        if (tmos_start_task(game_task, BATTERY_RETRY_EVENT, MS1_TO_SYSTEM_TIME(BATTERY_RETRY_MS))) {
+            return;
+        }
+        ++battery.retry_timer_failed;
+    }
+    battery_retries_left = 0u;
+}
+
 static void tick_battery(void)
 {
     const uint16_t conn = active_conn;
-    const uint8_t linked = conn != GAP_CONNHANDLE_INIT && linkDB_Up(conn) && link_is_encrypted(conn);
-    const uint8_t notify = linked &&
-        GATTServApp_ReadCharCfg(conn, battery_clients) == GATT_CLIENT_CFG_NOTIFY;
+    const uint8_t notify = battery_notify_enabled(conn);
+    const uint8_t debug = stream_mode == STREAM_DEBUG && link_is_encrypted(conn) && linkDB_Up(conn);
+    ++battery.ticks;
     /* Command-driven sampling: keep the ADC off unless battery data is consumed. */
-    if (notify || (linked && stream_mode == STREAM_DEBUG)) {
+    if (notify || debug) {
         refresh_battery();
     }
-    if (notify) {
-        notify_bytes(conn, battery_attributes[BATT_ATTR_LEVEL].handle, &battery_percent, 1u);
+    if (notify && battery.sample.status == BOARD_BATTERY_OK) {
+        battery_retries_left = BATTERY_MAX_RETRIES;
+        send_battery_notification();
     }
 }
 
@@ -490,13 +635,22 @@ static tmosEvents process_event(tmosTaskID task, tmosEvents events)
         }
         return events ^ SYS_EVENT_MSG;
     }
+    if (events & BATTERY_EVENT) {
+        tmos_stop_task(game_task, BATTERY_RETRY_EVENT);
+        battery_retries_left = 0u;
+        tick_battery();
+        return events & ~(BATTERY_EVENT | BATTERY_RETRY_EVENT);
+    }
+    if (events & BATTERY_RETRY_EVENT) {
+        if (battery_retries_left) {
+            --battery_retries_left;
+            send_battery_notification();
+        }
+        return events ^ BATTERY_RETRY_EVENT;
+    }
     if (events & STREAM_EVENT) {
         tick_stream();
         return events ^ STREAM_EVENT;
-    }
-    if (events & BATTERY_EVENT) {
-        tick_battery();
-        return events ^ BATTERY_EVENT;
     }
     return 0u;
 }
@@ -510,7 +664,7 @@ void GameService_Init(void)
     linkDB_Register(link_changed);
     GATTServApp_RegisterService(game_attributes, GATT_NUM_ATTRS(game_attributes),
                                 GATT_MAX_ENCRYPT_KEY_SIZE, &game_callbacks);
-    GATTServApp_RegisterService(battery_attributes, GATT_NUM_ATTRS(battery_attributes),
-                                GATT_MAX_ENCRYPT_KEY_SIZE, &game_callbacks);
-    tmos_start_reload_task(game_task, BATTERY_EVENT, MS1_TO_SYSTEM_TIME(BATTERY_PERIOD_MS));
+    battery.register_result = GATTServApp_RegisterService(battery_attributes, GATT_NUM_ATTRS(battery_attributes),
+                                                          GATT_MAX_ENCRYPT_KEY_SIZE, &game_callbacks);
+    start_battery_timer();
 }

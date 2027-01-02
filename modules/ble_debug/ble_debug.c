@@ -10,6 +10,7 @@
                            0x7e, 0x47, 0xda, 0x0a, 0x9c, 0x01, 0x93, 0x6d
 #define STATUS_CAPACITY (sizeof("wake=unknown hall=1\nvib=1 idle_ms=65535\n" \
                                 "edges=4294967295\npair=255 status=255\nlast_drop=255\n") - 1u)
+#define STATUS_DETAIL_CAPACITY 272u
 
 static uint8_t advertising_data[] = {
     2, GAP_ADTYPE_FLAGS, GAP_ADTYPE_FLAGS_GENERAL | GAP_ADTYPE_FLAGS_BREDR_NOT_SUPPORTED,
@@ -29,7 +30,7 @@ static const uint8_t status_uuid[] = {0x02, 0x00, 0xdd, 0xef, 0x63, 0xcd, 0x1b, 
                                       0x7e, 0x47, 0xda, 0x0a, 0x9c, 0x01, 0x93, 0x6d};
 static const gattAttrType_t debug_service = {ATT_UUID_SIZE, service_uuid};
 static uint8_t status_properties = GATT_PROP_READ | GATT_PROP_NOTIFY;
-static char status_value[STATUS_CAPACITY];
+static char status_value[STATUS_CAPACITY + STATUS_DETAIL_CAPACITY];
 static uint16_t status_length;
 static gattCharCfg_t status_clients[PERIPHERAL_MAX_CONNECTION];
 static gattAttribute_t attributes[] = {
@@ -46,10 +47,16 @@ static uint8_t pairing_state = 0xFF;
 static uint8_t pairing_status = 0xFF;
 static uint8_t last_disconnect_reason;
 static BleDebugSampleReader read_sample;
+static BleDebugDetailFormatter format_status_detail;
 static BleDebugLinkState link_state;
 static uint8_t advertising_enabled;
 static uint8_t hall_quiesce;
 static uint8_t terminate_requested;
+
+uint8_t BleDebug_GetLastDisconnectReason(void)
+{
+    return last_disconnect_reason;
+}
 
 static uint8_t write_descriptor(uint16_t handle, gattAttribute_t *attr, uint8_t *value,
                                 uint16_t length, uint16_t offset, uint8_t method)
@@ -110,6 +117,10 @@ static uint8_t read_attribute(uint16_t handle, gattAttribute_t *attr, uint8_t *v
     if (attr == &attributes[2]) {
         if (offset == 0) {
             status_length = make_status(status_value);
+            if (format_status_detail != NULL) {
+                status_length += format_status_detail(status_value + status_length,
+                                                       sizeof(status_value) - status_length);
+            }
         }
         if (offset > status_length) {
             return ATT_ERR_INVALID_OFFSET;
@@ -298,7 +309,7 @@ static tmosEvents process_event(tmosTaskID task, tmosEvents events)
     return 0;
 }
 
-void BleDebug_Init(BleDebugSampleReader sample_reader)
+void BleDebug_Init(BleDebugSampleReader sample_reader, BleDebugDetailFormatter format_detail)
 {
     uint8_t enabled = TRUE;
     /* The central controls pairing, including when accessing an encrypted attribute. */
@@ -309,6 +320,7 @@ void BleDebug_Init(BleDebugSampleReader sample_reader)
     uint8_t filter = GAP_FILTER_POLICY_ALL;
 
     read_sample = sample_reader;
+    format_status_detail = format_detail;
     debug_task = TMOS_ProcessEventRegister(process_event);
     GAPRole_SetParameter(GAPROLE_ADV_EVENT_TYPE, sizeof(advertising_type), &advertising_type);
     GAPRole_SetParameter(GAPROLE_ADV_FILTER_POLICY, sizeof(filter), &filter);

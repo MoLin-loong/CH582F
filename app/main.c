@@ -1,4 +1,5 @@
 #include "HAL.h"
+#include <stdio.h>
 #include "board_sensors.h"
 #include "ble_debug.h"
 #include "game_service.h"
@@ -9,7 +10,6 @@
 #include "ota.h"
 #endif
 #ifdef WITH_USB_DEBUG
-#include <stdio.h>
 #include "usb_debug.h"
 #endif
 
@@ -44,6 +44,28 @@ static BleDebugSample read_power_sample(void)
     };
 }
 
+static uint16_t format_battery_detail(char *text, uint16_t capacity)
+{
+    GameBatteryDebug battery;
+    GameService_GetBatteryDebug(&battery);
+    const int length = snprintf(text, capacity,
+        "bat_mv=%d raw=%d pga_db=%d sample=%u\n"
+        "bat_last_mv=%d age_ms=%lu\n"
+        "bat_tick=%lu ok=%lu fail=%lu last=%u\n"
+        "bat_link=%u enc=%u cccd=%04x wr=%02x reg=%02x timer=%02x\n"
+        "bat_tx=%lu fail=%lu rc=%02x last=%02x retry_timer_fail=%lu\n",
+        battery.sample.cell_mv, battery.sample.raw_code, battery.sample.gain_db,
+        (unsigned)battery.sample.status, battery.last_good_mv, (unsigned long)battery.last_good_age_ms,
+        (unsigned long)battery.ticks, (unsigned long)battery.samples_ok, (unsigned long)battery.samples_failed,
+        (unsigned)battery.last_sample_failure,
+        (unsigned)battery.connection, (unsigned)battery.encrypted, (unsigned)battery.cccd,
+        (unsigned)battery.cccd_result, (unsigned)battery.register_result, (unsigned)battery.timer_result,
+        (unsigned long)battery.notifications_queued, (unsigned long)battery.notifications_failed,
+        (unsigned)battery.notify_result, (unsigned)battery.last_notify_failure,
+        (unsigned long)battery.retry_timer_failed);
+    return length > 0 && length < capacity ? (uint16_t)length : 0u;
+}
+
 static void prepare_for_sleep(void)
 {
 #ifdef WITH_USB_DEBUG
@@ -53,9 +75,15 @@ static void prepare_for_sleep(void)
 }
 
 #ifdef WITH_USB_DEBUG
+static uint32_t last_tmos_start;
+static uint32_t max_tmos_gap;
+static uint32_t max_imu_run;
+static uint8_t track_radio_timing;
+
 static void poll_usb_debug(void)
 {
     static uint32_t last_sample;
+    static uint8_t slot;
     const uint32_t now = TMOS_GetSystemClock();
     if (now - last_sample < MS1_TO_SYSTEM_TIME(250)) {
         return;
@@ -75,23 +103,56 @@ static void poll_usb_debug(void)
         return;
     }
     char line[80];
-    static uint32_t last_stream_stats;
+    const uint8_t log_slot = slot++ & 3u;
     GameDebugStats stats;
-    if (now - last_stream_stats >= MS1_TO_SYSTEM_TIME(1000) &&
-        GameService_GetDebugStats(&stats)) {
-        last_stream_stats = now;
-        const int n = snprintf(line, sizeof(line), "%s ci%u m%u t%lu q%lu d%lu\r\n",
+    if (log_slot == 0u && GameService_GetDebugStats(&stats)) {
+        const int n = snprintf(line, sizeof(line), "%s ci%u m%u t%lu q%lu d%lu a%lu p%lu e%02x\r\n",
                                stats.game ? "game" : "dbg",
                                (unsigned)stats.interval_units, (unsigned)stats.mtu,
                                (unsigned long)stats.ticks, (unsigned long)stats.queued,
-                               (unsigned long)stats.dropped);
+                               (unsigned long)stats.dropped, (unsigned long)stats.tilt_unavailable,
+                               (unsigned long)stats.pressure_failures, (unsigned)stats.last_tx_error);
+        if (n > 0 && n <= 64) {
+            UsbDebug_TryWrite(line, (uint8_t)n);
+        }
+        return;
+    }
+    if (log_slot == 1u) {
+        GameBatteryDebug battery;
+        GameService_GetBatteryDebug(&battery);
+        const int n = snprintf(line, sizeof(line), "bat %dmV raw%d g%d s%u c%u tx%lu e%02x\r\n",
+                               battery.sample.cell_mv, battery.sample.raw_code, battery.sample.gain_db,
+                               (unsigned)battery.sample.status, (unsigned)battery.cccd,
+                               (unsigned long)battery.notifications_queued, (unsigned)battery.notify_result);
         if (n > 0 && n <= 64) {
             UsbDebug_TryWrite(line, (uint8_t)n);
         }
         return;
     }
     ImuDebugSample imu;
-    if (Imu_GetDebugSample(&imu)) {
+    const uint8_t imu_active = Imu_GetDebugSample(&imu);
+    if (log_slot == 2u) {
+        const int n = snprintf(line, sizeof(line), "link r%02x k%02x d%02x tm%lu im%lu a%lu\r\n",
+                               (unsigned)status.reset_cause, (unsigned)status.reset_marker,
+                               (unsigned)BleDebug_GetLastDisconnectReason(),
+                               (unsigned long)(max_tmos_gap / (FREQ_SYS / 1000000u)),
+                               (unsigned long)(max_imu_run / (FREQ_SYS / 1000000u)),
+                               (unsigned long)(imu_active ? imu.sample_age_ms : UINT32_MAX));
+        if (n > 0 && n <= 64) {
+            UsbDebug_TryWrite(line, (uint8_t)n);
+        }
+        return;
+    }
+    if (imu_active && log_slot == 3u && !(slot & 4u)) {
+        const int n = snprintf(line, sizeof(line), "imus s%u n%lu miss%lu spi%lu\r\n",
+                               (unsigned)imu.stage, (unsigned long)imu.samples,
+                               (unsigned long)imu.missed_polls, (unsigned long)imu.spi_timeouts);
+        if (n > 0 && n <= 64) {
+            UsbDebug_TryWrite(line, (uint8_t)n);
+        }
+        return;
+    }
+    if (imu_active) {
         const int size = snprintf(line, sizeof(line),
                                   "imu %02x %02x %lu %d,%d,%d %d,%d,%d\r\n",
                                   (unsigned)imu.chip_id, (unsigned)imu.internal_status,
@@ -116,6 +177,38 @@ static void poll_usb_debug(void)
     }
 }
 #endif
+
+static void service_radio_and_imu(uint8_t connected)
+{
+#ifdef WITH_USB_DEBUG
+    if (connected) {
+        const uint32_t now = SYS_GetSysTickCnt();
+        if (!track_radio_timing) {
+            max_tmos_gap = 0u;
+            max_imu_run = 0u;
+        } else if (now - last_tmos_start > max_tmos_gap) {
+            max_tmos_gap = now - last_tmos_start;
+        }
+        last_tmos_start = now;
+    }
+    track_radio_timing = connected;
+#else
+    (void)connected;
+#endif
+    TMOS_SystemProcess();
+#ifdef WITH_USB_DEBUG
+    const uint32_t imu_start = connected ? SYS_GetSysTickCnt() : 0u;
+#endif
+    Imu_Poll();
+#ifdef WITH_USB_DEBUG
+    if (connected) {
+        const uint32_t elapsed = SYS_GetSysTickCnt() - imu_start;
+        if (elapsed > max_imu_run) {
+            max_imu_run = elapsed;
+        }
+    }
+#endif
+}
 
 #ifdef WITH_MOTION_STOP_ONLY
 static void poll_stop_control(uint8_t sleep_due)
@@ -152,7 +245,7 @@ int main(void)
     CH58X_BLEInit();
     HAL_Init();
     GAPRole_PeripheralInit();
-    BleDebug_Init(read_power_sample);
+    BleDebug_Init(read_power_sample, format_battery_detail);
 #ifdef WITH_OTA
     Ota_Init();
 #endif
@@ -178,8 +271,7 @@ int main(void)
         if (Power_IsHallPending()) {
             GameService_Stop();
             BleDebug_PrepareForHall();
-            TMOS_SystemProcess();
-            Imu_Poll();
+            service_radio_and_imu(connected);
             StatusLed_Poll(current_led_mode());
 #ifdef WITH_USB_DEBUG
             poll_usb_debug();
@@ -197,8 +289,7 @@ int main(void)
             BleDebug_StartAdvertising();
         }
 #endif
-        TMOS_SystemProcess();
-        Imu_Poll();
+        service_radio_and_imu(connected);
         StatusLed_Poll(current_led_mode());
 #ifdef WITH_USB_DEBUG
         poll_usb_debug();
